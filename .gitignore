@@ -1,0 +1,16 @@
+# Render intermediates and media stay out of the entry repository:
+# the entry is the X post named in POST.json, and the game's source
+# (game.html, render.py) is what belongs here.
+frames/
+sceneA/
+sceneB/
+sceneC/
+sceneE/
+verify/
+out/
+__pycache__/
+*.mp4
+*.wav
+*.webm
+*.png
+codes.mjs

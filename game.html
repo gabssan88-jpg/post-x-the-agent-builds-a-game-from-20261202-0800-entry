@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Stack the Moon — a one-prompt game</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #070b1d; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="game" width="720" height="1280"></canvas>
+<script>
+'use strict';
+// STACK THE MOON — a tiny one-tap timing stacker.
+// One tap drops the sliding block. Flush landings build a PERFECT combo,
+// sloppy ones shear the overhang off. Nine blocks reach the moon.
+// The simulation is a pure function of time: stateAt(t) replays the fixed
+// script of drops, so the video capture and the playable game share one
+// code path. Without ?t= the same step function runs live and a click or
+// tap drops the block instead of the script.
+
+const W = 720, H = 1280;
+const BLOCK_H = 46;
+const GROUND_TOP = 1070;            // world y of the base platform's top
+const BASE_W = 300;
+const PALETTE = ['#ff5d8f', '#ffb84d', '#4dd0a6', '#5db9ff', '#b18cff',
+                 '#ff7a5c', '#6ee7ff', '#ff8fb3', '#ffd84d'];
+const TARGET_DX = [0, 0, 16, 0, -4, 0, 24, 0, 0];  // scripted aim offsets
+const TOTAL_BLOCKS = 9;
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+// Deterministic star field (seeded, same sky every run).
+function mulberry(seed) {
+  return function () {
+    seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const starRand = mulberry(20261203);
+const STARS = Array.from({ length: 90 }, () => ({
+  x: starRand() * W, y: starRand() * 900, r: 1 + starRand() * 2.2,
+  tw: starRand() * Math.PI * 2,
+}));
+
+// Triangle-wave position of a block sliding between lo and hi.
+function slideX(startX, speed, dt, lo, hi) {
+  const span = hi - lo;
+  let p = (startX - lo + speed * dt) % (2 * span);
+  if (p < 0) p += 2 * span;
+  return p <= span ? lo + p : hi - (p - span);
+}
+
+function freshState() {
+  return {
+    t: 0,
+    stack: [{ x: W / 2 - BASE_W / 2, w: BASE_W, color: '#3a4470', base: true }],
+    current: null,          // { w, spawnT, dropT, color }
+    falling: [],            // sheared-off pieces { x, y, w, vy, color, bornT }
+    score: 0, combo: 0, bestCombo: 0,
+    lastPerfectT: -10, lastDropT: -10, lastDropWasPerfect: false,
+    shift: 0,               // camera rise, eased toward its target
+    finished: false, finishT: 0,
+    drops: 0, dropLog: [],
+  };
+}
+
+function topBlock(s) { return s.stack[s.stack.length - 1]; }
+
+function spawn(s, atT) {
+  const top = topBlock(s);
+  const level = s.stack.length - 1;              // blocks already stacked
+  const speed = 250 + 36 * level;
+  const lo = top.w / 2 + 8, hi = W - top.w / 2 - 8;
+  const startX = lo;
+  const targetCx = top.x + top.w / 2 + (TARGET_DX[level] ?? 0);
+  const travel = Math.max(0.15, (targetCx - startX) / speed);
+  s.current = {
+    w: top.w, spawnT: atT, dropT: atT + travel, speed, lo, hi, startX,
+    color: PALETTE[level % PALETTE.length], moon: level === TOTAL_BLOCKS - 1,
+  };
+}
+
+function currentCx(s, t) {
+  const c = s.current;
+  return slideX(c.startX, c.speed, t - c.spawnT, c.lo, c.hi);
+}
+
+function doDrop(s, t) {
+  const c = s.current;
+  const top = topBlock(s);
+  const cx = currentCx(s, t);
+  const bx = cx - c.w / 2;
+  const left = Math.max(bx, top.x), right = Math.min(bx + c.w, top.x + top.w);
+  s.lastDropT = t;
+  if (right <= left) { s.finished = true; s.finishT = t; s.current = null; return; }
+  const dx = cx - (top.x + top.w / 2);
+  const perfect = Math.abs(dx) <= 6;
+  if (perfect) {
+    s.combo += 1; s.bestCombo = Math.max(s.bestCombo, s.combo);
+    s.score += 10 + 10 * s.combo;
+    s.lastPerfectT = t; s.lastDropWasPerfect = true;
+    s.stack.push({ x: top.x, w: top.w, color: c.color, moon: c.moon });
+  } else {
+    s.combo = 0; s.score += 10; s.lastDropWasPerfect = false;
+    const cutX = bx < top.x ? bx : right;
+    const cutW = c.w - (right - left);
+    s.falling.push({ x: cutX, y: GROUND_TOP - s.stack.length * BLOCK_H,
+                     w: cutW, vy: 0, color: c.color, bornT: t });
+    s.stack.push({ x: left, w: right - left, color: c.color, moon: c.moon });
+  }
+  s.drops += 1;
+  s.dropLog.push({ t: Math.round(t * 1000) / 1000, perfect, score: s.score });
+  s.current = null;
+  if (s.stack.length - 1 >= TOTAL_BLOCKS) { s.finished = true; s.finishT = t; }
+  else spawn(s, t + 0.35);
+}
+
+// Advance the world to time t in fixed steps (deterministic replay).
+function stateAt(t, manualDrops) {
+  const s = freshState();
+  spawn(s, 0.25);
+  const dt = 1 / 240;
+  let manualIdx = 0;
+  for (let now = 0; now < t; now += dt) {
+    s.t = now;
+    if (s.current) {
+      const scripted = manualDrops ? null : s.current.dropT;
+      const manual = manualDrops && manualIdx < manualDrops.length
+        ? manualDrops[manualIdx] : null;
+      const dropAt = manualDrops ? manual : scripted;
+      if (dropAt !== null && now >= dropAt) {
+        doDrop(s, dropAt);
+        if (manualDrops) manualIdx += 1;
+      }
+    }
+    for (const f of s.falling) { f.vy += 2600 * dt; f.y += f.vy * dt; }
+    s.falling = s.falling.filter((f) => now - f.bornT < 1.1);
+    const targetShift = Math.max(0, (s.stack.length - 5) * BLOCK_H);
+    s.shift += (targetShift - s.shift) * Math.min(1, dt * 5);
+  }
+  s.t = t;
+  return s;
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function drawBlock(x, y, w, color, moon) {
+  ctx.fillStyle = color;
+  roundRect(x, y, w, BLOCK_H - 4, 9); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.28)';
+  roundRect(x + 6, y + 5, Math.max(10, w - 12), 9, 4); ctx.fill();
+  if (moon) {
+    ctx.fillStyle = '#fff3c4';
+    ctx.beginPath(); ctx.arc(x + w / 2, y + BLOCK_H / 2 - 2, 13, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = color;
+    ctx.beginPath(); ctx.arc(x + w / 2 + 7, y + BLOCK_H / 2 - 6, 11, 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+function draw(s) {
+  const t = s.t;
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, '#070b1d'); grad.addColorStop(0.6, '#101736');
+  grad.addColorStop(1, '#1a2150');
+  ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
+
+  for (const st of STARS) {
+    ctx.globalAlpha = 0.45 + 0.4 * Math.sin(t * 1.7 + st.tw);
+    ctx.fillStyle = '#dfe8ff';
+    ctx.beginPath(); ctx.arc(st.x, st.y, st.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // The moon the tower is climbing toward.
+  const glow = ctx.createRadialGradient(588, 150, 10, 588, 150, 170);
+  glow.addColorStop(0, 'rgba(255,243,196,0.5)'); glow.addColorStop(1, 'rgba(255,243,196,0)');
+  ctx.fillStyle = glow; ctx.fillRect(400, 0, 320, 340);
+  ctx.fillStyle = '#ffedb8';
+  ctx.beginPath(); ctx.arc(588, 150, 62, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#f5d98f';
+  ctx.beginPath(); ctx.arc(562, 132, 11, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(606, 172, 8, 0, Math.PI * 2); ctx.fill();
+
+  const shift = s.shift;
+  // Ground
+  ctx.fillStyle = '#232c5e';
+  ctx.fillRect(0, GROUND_TOP + BLOCK_H + shift, W, H);
+  ctx.fillStyle = '#2e3a7d';
+  ctx.fillRect(0, GROUND_TOP + BLOCK_H + shift, W, 8);
+
+  // Tower
+  s.stack.forEach((b, i) => {
+    const y = GROUND_TOP - i * BLOCK_H + shift;
+    if (b.base) {
+      ctx.fillStyle = b.color;
+      roundRect(b.x, y, b.w, BLOCK_H - 4, 9); ctx.fill();
+    } else drawBlock(b.x, y, b.w, b.color, b.moon);
+  });
+
+  // Sheared pieces falling away
+  for (const f of s.falling) {
+    ctx.globalAlpha = Math.max(0, 1 - (t - f.bornT) / 1.1);
+    drawBlock(f.x, f.y + shift, f.w, f.color, false);
+  }
+  ctx.globalAlpha = 1;
+
+  // The sliding block + its drop guide
+  if (s.current && !s.finished) {
+    const cx = currentCx(s, t);
+    const y = GROUND_TOP - s.stack.length * BLOCK_H + shift - 30;
+    const topY = GROUND_TOP - (s.stack.length - 1) * BLOCK_H + shift;
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+    ctx.setLineDash([6, 8]); ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(cx, y + BLOCK_H); ctx.lineTo(cx, topY); ctx.stroke();
+    ctx.setLineDash([]);
+    drawBlock(cx - s.current.w / 2, y, s.current.w, s.current.color, s.current.moon);
+  }
+
+  // HUD
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 38px "DejaVu Sans", sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('SCORE ' + s.score, 28, 60);
+  if (s.combo > 0) {
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#ffd84d';
+    ctx.fillText('COMBO x' + s.combo, W - 28, 60);
+  }
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 27px "DejaVu Sans", sans-serif';
+  ctx.fillStyle = '#aebfff';
+  ctx.fillText('S T A C K   T H E   M O O N', W / 2, 112);
+
+  // PERFECT flash
+  const sincePerfect = t - s.lastPerfectT;
+  if (sincePerfect < 0.75 && s.lastDropWasPerfect) {
+    const pop = 1 + 0.25 * Math.max(0, 1 - sincePerfect / 0.18);
+    ctx.save();
+    ctx.translate(W / 2, 430); ctx.scale(pop, pop);
+    ctx.globalAlpha = Math.min(1, (0.75 - sincePerfect) / 0.3);
+    ctx.fillStyle = '#ffd84d';
+    ctx.font = 'bold 72px "DejaVu Sans", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('PERFECT!', 0, 0);
+    ctx.restore(); ctx.globalAlpha = 1;
+  }
+
+  // Finale
+  if (s.finished && s.stack.length - 1 >= TOTAL_BLOCKS) {
+    const ft = t - s.finishT;
+    ctx.globalAlpha = Math.min(1, ft / 0.4);
+    ctx.fillStyle = '#ffedb8';
+    ctx.font = 'bold 64px "DejaVu Sans", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('MOON REACHED!', W / 2, 330);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 44px "DejaVu Sans", sans-serif';
+    ctx.fillText('FINAL SCORE ' + s.score, W / 2, 398);
+    ctx.restore && ctx.restore();
+    ctx.globalAlpha = 1;
+  }
+
+  if (!s.finished) {
+    ctx.fillStyle = 'rgba(255,255,255,0.75)';
+    ctx.font = '28px "DejaVu Sans", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('one tap. perfect stack.', W / 2, 158);
+  }
+}
+
+// Entry: ?t=<seconds> renders one deterministic frame (video capture);
+// otherwise the game runs live and clicks/taps drop the block.
+const params = new URLSearchParams(location.search);
+if (params.has('debug')) {
+  const s = stateAt(20, null);
+  document.body.textContent = JSON.stringify({ drops: s.dropLog, finishT: s.finishT, score: s.score });
+} else if (params.has('t')) {
+  draw(stateAt(parseFloat(params.get('t')), null));
+} else {
+  const drops = [];
+  const start = performance.now();
+  canvas.addEventListener('pointerdown', () => {
+    drops.push((performance.now() - start) / 1000);
+  });
+  (function frame() {
+    draw(stateAt((performance.now() - start) / 1000, drops));
+    requestAnimationFrame(frame);
+  })();
+}
+</script>
+</body>
+</html>
